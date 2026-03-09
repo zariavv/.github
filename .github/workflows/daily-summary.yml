@@ -1,0 +1,136 @@
+name: Daily Summary
+
+on:
+  schedule:
+    - cron: "0 18 * * *"  # 21:00 MSK (UTC+3)
+  workflow_dispatch:
+
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate and send daily summary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOPIC_ID: "1"
+          GH_OWNER: "zariavv"
+        run: |
+          python3 << 'PYEOF'
+          import json
+          import subprocess
+          import urllib.request
+          import os
+          from datetime import datetime, timezone, timedelta
+
+          msk = timezone(timedelta(hours=3))
+          now = datetime.now(msk)
+          today = now.strftime("%Y-%m-%d")
+          day_display = now.strftime("%d.%m.%Y")
+
+          owner = os.environ["GH_OWNER"]
+          bot_token = os.environ["BOT_TOKEN"]
+          chat_id = os.environ["CHAT_ID"]
+          topic_id = os.environ["TOPIC_ID"]
+
+          def gh_api(endpoint):
+              result = subprocess.run(
+                  ["gh", "api", endpoint, "--paginate"],
+                  capture_output=True, text=True
+              )
+              if result.returncode != 0:
+                  return {"items": []}
+              try:
+                  data = json.loads(result.stdout)
+                  return data if isinstance(data, dict) else {"items": data}
+              except json.JSONDecodeError:
+                  return {"items": []}
+
+          def escape_html(text):
+              if not text:
+                  return ""
+              return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("#", "")
+
+          created_issues = gh_api(
+              f"search/issues?q=author:{owner}+type:issue+created:{today}&per_page=100"
+          ).get("items", [])
+
+          closed_issues = gh_api(
+              f"search/issues?q=author:{owner}+type:issue+closed:{today}&per_page=100"
+          ).get("items", [])
+
+          created_prs = gh_api(
+              f"search/issues?q=author:{owner}+type:pr+created:{today}&per_page=100"
+          ).get("items", [])
+
+          merged_prs = gh_api(
+              f"search/issues?q=author:{owner}+type:pr+merged:{today}&per_page=100"
+          ).get("items", [])
+
+          closed_issue_urls = {i["html_url"] for i in closed_issues}
+          created_issues = [i for i in created_issues if i["html_url"] not in closed_issue_urls]
+
+          merged_pr_urls = {p["html_url"] for p in merged_prs}
+          created_prs = [p for p in created_prs if p["html_url"] not in merged_pr_urls]
+
+          def extract_repo(url):
+              parts = url.replace("https://github.com/", "").split("/")
+              return f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else "unknown"
+
+          def repo_short(full):
+              return full.split("/")[-1] if "/" in full else full
+
+          by_repo = {}
+          for item in created_issues:
+              repo = extract_repo(item["html_url"])
+              by_repo.setdefault(repo, []).append(("🆕", item))
+          for item in closed_issues:
+              repo = extract_repo(item["html_url"])
+              by_repo.setdefault(repo, []).append(("✅", item))
+          for item in created_prs:
+              repo = extract_repo(item["html_url"])
+              by_repo.setdefault(repo, []).append(("🔀", item))
+          for item in merged_prs:
+              repo = extract_repo(item["html_url"])
+              by_repo.setdefault(repo, []).append(("🟣", item))
+
+          total_new = len(created_issues)
+          total_closed = len(closed_issues)
+          total_pr = len(created_prs)
+          total_merged = len(merged_prs)
+          total = total_new + total_closed + total_pr + total_merged
+
+          if total == 0:
+              msg = f"📊 <b>Итоги дня — {day_display}</b>\n\nСегодня без изменений 🏖"
+          else:
+              msg = f"📊 <b>Итоги дня — {day_display}</b>\n"
+              msg += f"🆕 {total_new} · ✅ {total_closed} · 🔀 {total_pr} · 🟣 {total_merged}\n"
+
+              for repo, items in sorted(by_repo.items()):
+                  msg += f"\n📂 <b>{repo_short(repo)}</b>\n"
+                  for emoji, item in items:
+                      num = item.get("number", "")
+                      title = escape_html(item.get("title", ""))
+                      url = item.get("html_url", "")
+                      msg += f"  {emoji} <a href=\"{url}\">#{num}</a> {title}\n"
+
+          payload = json.dumps({
+              "chat_id": chat_id,
+              "text": msg,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+              "message_thread_id": int(topic_id),
+          })
+
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{bot_token}/sendMessage",
+              data=payload.encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+          )
+          resp = urllib.request.urlopen(req)
+          result = json.loads(resp.read().decode())
+          if not result.get("ok"):
+              raise RuntimeError(f"Telegram API error: {result}")
+          print("Daily summary sent successfully")
+          PYEOF

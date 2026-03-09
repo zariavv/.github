@@ -1,0 +1,151 @@
+name: Telegram Notify (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      topic_id:
+        description: "Telegram topic (thread) ID for this repo"
+        required: true
+        type: string
+    secrets:
+      TELEGRAM_BOT_TOKEN:
+        required: true
+      TELEGRAM_CHAT_ID:
+        required: true
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Telegram notification
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOPIC_ID: ${{ inputs.topic_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ', ') }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ', ') }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.ref }}
+          PR_ADDITIONS: ${{ github.event.pull_request.additions }}
+          PR_DELETIONS: ${{ github.event.pull_request.deletions }}
+          REPO_FULL: ${{ github.repository }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          escape_html() {
+            echo "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/#//g'
+          }
+
+          truncate_body() {
+            local body="$1"
+            if [ ${#body} -gt 150 ]; then
+              echo "${body:0:150}…"
+            else
+              echo "$body"
+            fi
+          }
+
+          REPO_SHORT="${REPO_FULL#*/}"
+          EMOJI=""
+          HEADER=""
+          TITLE=""
+          URL=""
+          BODY=""
+          LABELS=""
+          EXTRA=""
+
+          if [ "$EVENT_NAME" = "issues" ]; then
+            TITLE=$(escape_html "$ISSUE_TITLE")
+            URL="$ISSUE_URL"
+            BODY=$(escape_html "$(truncate_body "$ISSUE_BODY")")
+            LABELS="$ISSUE_LABELS"
+            NUM="$ISSUE_NUMBER"
+
+            case "$EVENT_ACTION" in
+              opened)   EMOJI="🆕"; HEADER="Новый issue #${NUM}" ;;
+              closed)   EMOJI="✅"; HEADER="Issue закрыт #${NUM}" ;;
+              reopened) EMOJI="🔄"; HEADER="Issue переоткрыт #${NUM}" ;;
+              *)        echo "Skipping action: $EVENT_ACTION"; exit 0 ;;
+            esac
+
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            TITLE=$(escape_html "$PR_TITLE")
+            URL="$PR_URL"
+            BODY=$(escape_html "$(truncate_body "$PR_BODY")")
+            LABELS="$PR_LABELS"
+            NUM="$PR_NUMBER"
+
+            if [ "$EVENT_ACTION" = "closed" ] && [ "$PR_MERGED" = "true" ]; then
+              EMOJI="🟣"; HEADER="PR merged #${NUM}"
+            else
+              case "$EVENT_ACTION" in
+                opened)           EMOJI="🔀"; HEADER="Новый PR #${NUM}" ;;
+                closed)           EMOJI="❌"; HEADER="PR закрыт #${NUM}" ;;
+                ready_for_review) EMOJI="👀"; HEADER="PR готов к ревью #${NUM}" ;;
+                *)                echo "Skipping action: $EVENT_ACTION"; exit 0 ;;
+              esac
+            fi
+
+            EXTRA="🎯 <code>${PR_BASE}</code> ← <code>${PR_HEAD}</code>"
+            if [ -n "$PR_ADDITIONS" ] && [ -n "$PR_DELETIONS" ]; then
+              EXTRA="${EXTRA}
+          📊 <code>+${PR_ADDITIONS} −${PR_DELETIONS}</code>"
+            fi
+          else
+            echo "Unknown event: $EVENT_NAME"; exit 0
+          fi
+
+          MSG="${EMOJI} <b>${HEADER}</b>
+          <a href=\"${URL}\">${TITLE}</a>
+
+          📂 <code>${REPO_SHORT}</code>"
+
+          if [ -n "$BODY" ] && [ "$BODY" != "null" ]; then
+            MSG="${MSG}
+          📝 <i>${BODY}</i>"
+          fi
+
+          if [ -n "$LABELS" ]; then
+            MSG="${MSG}
+          🏷 <i>${LABELS}</i>"
+          fi
+
+          if [ -n "$EXTRA" ]; then
+            MSG="${MSG}
+          ${EXTRA}"
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg chat_id "$CHAT_ID" \
+            --arg text "$MSG" \
+            --arg topic "$TOPIC_ID" \
+            '{
+              chat_id: $chat_id,
+              text: $text,
+              parse_mode: "HTML",
+              disable_web_page_preview: true,
+              message_thread_id: ($topic | tonumber)
+            }')
+
+          RESPONSE=$(curl -s -X POST \
+            "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          OK=$(echo "$RESPONSE" | jq -r '.ok')
+          if [ "$OK" != "true" ]; then
+            echo "Telegram API error: $RESPONSE"
+            exit 1
+          fi
+
+          echo "Notification sent successfully"
